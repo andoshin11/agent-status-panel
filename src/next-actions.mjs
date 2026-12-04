@@ -1,6 +1,7 @@
 // Sends an action an agent proposed, or the answer to its question, when the user presses a button.
 // The phone says only which button: what to send comes from what the agent wrote, read again now,
 // so a phone cannot send anything else and a button from an earlier turn does nothing.
+import { chatAddressOf, createChatReader, lacksCommand } from './chat-reply.mjs'
 import { answerKeys, isCodexPermissionMenu, isPane, isPermissionMenu, listTerminals, offersOf, readPaneScreen, readScreen, readWorktrees, resolveOrcaCli, runOrca, settleAgents } from './orca-agents.mjs'
 
 export { isPermissionMenu }
@@ -20,6 +21,14 @@ const ESCAPE_KEY = '\u001b'
 const ALLOW_ONCE_KEY = '1'
 // On the review page the menu shows after the last question.
 const REVIEW_PAGE = 'Submit answers'
+// The send may have gone through: pressing again could send the message twice.
+const SEND_OUTCOME_UNKNOWN = new Set(['runtime_timeout', 'runtime_unavailable', 'operation_unknown'])
+
+/** A chat takes a next step as a message, as if typed in it; a busy chat queues it behind its turn. */
+async function sendToChat(cli, address, prompt) {
+  const result = await runOrca(cli, ['agent', 'send', '--id', address, '--text', prompt, '--json'], SEND_TIMEOUT_MS)
+  if (result?.status !== 'accepted') throw new Error('the chat did not accept the message')
+}
 
 async function sendPrompt(cli, handle, prompt) {
   const result = await runOrca(cli, ['terminal', 'send', '--terminal', handle, '--text', prompt, '--enter', '--wait-submit', SUBMIT_WAIT_SECONDS, '--json'], SEND_TIMEOUT_MS)
@@ -45,8 +54,9 @@ async function sendKeys(cli, handle, keys) {
  *   'draft' when a restart would lose what is typed in Claude Code's input box. It throws when sending fails.
  * @param restart  starts a Claude session again, see restart.mjs
  * @param grantRest  allows the rest of the turn of a Claude session id, through the Milestone plugin
+ * @param sendChat  sends a prompt to an agent in an Orca chat with `orca agent send`
  */
-export function createNextSender({ cli = resolveOrcaCli(), read = readWorktrees, readQuestion = async () => null, readSuggestions, readCall, readTurnEnded = async () => null, readLaunch, readGrants, restart = async () => false, grantRest = async () => { throw new Error('cannot allow the rest of a turn') }, terminals = listTerminals, send = sendPrompt, pressKeys = sendKeys, stash = stashDraft, screen = readScreen, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onSent = () => {}, log = () => {} } = {}) {
+export function createNextSender({ cli = resolveOrcaCli(), read = readWorktrees, readQuestion = async () => null, readSuggestions, readCall, readTurnEnded = async () => null, readLaunch, readGrants, restart = async () => false, grantRest = async () => { throw new Error('cannot allow the rest of a turn') }, terminals = listTerminals, send = sendPrompt, sendChat = sendToChat, readChatReply = createChatReader((args) => runOrca(cli, args)), pressKeys = sendKeys, stash = stashDraft, screen = readScreen, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onSent = () => {}, log = () => {} } = {}) {
   const used = new Set()
 
   function take(offer) {
@@ -65,13 +75,32 @@ export function createNextSender({ cli = resolveOrcaCli(), read = readWorktrees,
     await pressKeys(cli, handle, SUBMIT_KEY)
   }
 
+  /** Only a next step reaches a chat: it has no menu to press, see chat-reply.mjs. */
+  async function nextInChat(found, suggestion) {
+    const address = chatAddressOf(found.paneKey)
+    if (!suggestion?.prompt || suggestion.action || suggestion.keys || !address || used.has(found.id)) return false
+    take(found.id)
+    try {
+      await sendChat(cli, address, suggestion.prompt)
+    } catch (error) {
+      if (!SEND_OUTCOME_UNKNOWN.has(error.orcaCode)) used.delete(found.id)
+      // An Orca without `agent send`: nothing was sent, and the button has nothing to do.
+      if (lacksCommand(error)) return false
+      throw error
+    }
+    log(`sent a proposed action to a ${found.agent} chat`)
+    onSent()
+    return true
+  }
+
   return async function next({ offer, index, answers, confirmed = false }) {
     if (used.has(offer)) return false
-    const found = (await offersOf(await settleAgents(await read(cli), readTurnEnded), readQuestion, readSuggestions, readCall, (paneKey) => readPaneScreen(cli, paneKey, terminals, screen), readLaunch, readGrants)).find((candidate) => candidate.id === offer)
+    const found = (await offersOf(await settleAgents(await read(cli), readTurnEnded), readQuestion, readSuggestions, readCall, (paneKey) => readPaneScreen(cli, paneKey, terminals, screen), readLaunch, { ...readGrants, readChatReply })).find((candidate) => candidate.id === offer)
     const keys = answers ? answerKeys(found?.questions, answers) : null
     const suggestion = answers ? null : found?.suggestions[index]
     if (!keys && !suggestion) return false
     if (suggestion?.action === 'allow' && found.dangerous && !confirmed) return 'confirm'
+    if (found.chat) return nextInChat(found, suggestion)
     const terminal = (await terminals(cli)).find((candidate) => isPane(candidate, found.paneKey) && candidate.writable)
     if (!terminal) return false
     if (suggestion?.action === 'restart') {

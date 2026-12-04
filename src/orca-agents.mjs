@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { basename } from 'node:path'
+import { chatAddressOf, createChatReader, isChat } from './chat-reply.mjs'
 import { riskLabel, riskOf, whereOf } from './risk.mjs'
 
 const BUNDLED_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -211,6 +212,43 @@ function soleAgent(worktree) {
   // Orca keeps the record of a pane that has closed, without this field.
   const agents = mainAgents(worktree).filter((agent) => agent.hasLivePty === true)
   return agents.length === 1 ? agents[0] : null
+}
+
+/**
+ * The one agent of a workspace that runs in an Orca chat, with no terminal agent beside it: with two,
+ * a button could not say which it means.
+ */
+function soleChat(worktree) {
+  if (worktree.isArchived) return null
+  const agents = mainAgents(worktree)
+  if (agents.some((agent) => agent.hasLivePty === true)) return null
+  const chats = agents.filter(isChat)
+  return chats.length === 1 ? chats[0] : null
+}
+
+/**
+ * What an agent in a chat proposed when its turn ended, read whole with `orca agent read`. Only its
+ * next steps become buttons, sent to the chat as a message; its questions and permissions are
+ * answered with the chat's own buttons, which a message does not press, so they are left to the
+ * attention they raise.
+ */
+async function chatOffer(worktree, readChatReply) {
+  const agent = soleChat(worktree)
+  if (agent?.state !== 'done') return null
+  const reply = await readChatReply(agent).catch(() => null)
+  const suggestions = parseSuggestions(reply)
+  if (suggestions.length === 0) return null
+  return {
+    id: offerId(agent, 'chat'),
+    kind: 'proposal',
+    since: agent.stateStartedAt ?? 0,
+    path: worktree.path,
+    agent: agent.agentType,
+    paneKey: agent.paneKey,
+    chat: true,
+    question: proposalContext(reply),
+    suggestions
+  }
 }
 
 function shorten(text, max) {
@@ -437,8 +475,9 @@ async function questionOffer(worktree, readQuestion) {
  * @param readRest  resolves a workspace path to `{ sessionId }` when its Claude session can allow
  *   the rest of a turn, else null
  * @param readAllowed  resolves a workspace path to what the rest of its Claude session's turn allowed
+ * @param readChatReply  resolves an agent in an Orca chat to the whole of its last reply, see chat-reply.mjs
  */
-export async function offersOf(worktrees, readQuestion, readSuggestions = async () => new Map(), readCall = async () => null, readPane = async () => null, readLaunch = async () => null, { readRest = async () => null, readAllowed = async () => [] } = {}) {
+export async function offersOf(worktrees, readQuestion, readSuggestions = async () => new Map(), readCall = async () => null, readPane = async () => null, readLaunch = async () => null, { readRest = async () => null, readAllowed = async () => [], readChatReply = async () => null } = {}) {
   const finished = worktrees.map(soleAgent).filter((agent) => agent?.agentType === 'claude' && agent.state === 'done')
   const shown = finished.length > 0 ? await readSuggestions(finished.map((agent) => agent.paneKey)).catch(() => new Map()) : new Map()
   const launches = new Map()
@@ -450,12 +489,12 @@ export async function offersOf(worktrees, readQuestion, readSuggestions = async 
   }
   const offers = offersFrom(worktrees, shown, launches)
   for (const worktree of worktrees) {
-    const offer = (await questionOffer(worktree, readQuestion)) ?? (await permissionOffer(worktree, readCall, readPane, readRest)) ?? (await codexPermissionOffer(worktree, readPane))
+    const offer = (await questionOffer(worktree, readQuestion)) ?? (await permissionOffer(worktree, readCall, readPane, readRest)) ?? (await codexPermissionOffer(worktree, readPane)) ?? (await chatOffer(worktree, readChatReply))
     if (offer) offers.push(offer)
   }
   const listed = []
   for (const offer of offers) {
-    listed.push(offer.agent === 'claude' && (offer.kind === 'proposal' || offer.menuHint) ? withAllowed(offer, await readAllowed(offer.path).catch(() => [])) : offer)
+    listed.push(offer.agent === 'claude' && !offer.chat && (offer.kind === 'proposal' || offer.menuHint) ? withAllowed(offer, await readAllowed(offer.path).catch(() => [])) : offer)
   }
   return listed
 }
@@ -526,7 +565,12 @@ export function runOrca(cli, args, timeout = 10_000) {
   return new Promise((resolve, reject) => {
     execFile(cli, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
       if (error) {
-        reject(new Error(`could not run the Orca CLI (exit ${error.code ?? 'unknown'})`))
+        // The CLI says why in JSON on stdout; its code tells a refusal from a failure.
+        let failure = null
+        try {
+          failure = JSON.parse(stdout)?.error ?? null
+        } catch {}
+        reject(Object.assign(new Error(failure?.message ?? `could not run the Orca CLI (exit ${error.code ?? 'unknown'})`), failure?.code ? { orcaCode: failure.code } : {}))
         return
       }
       try {
@@ -548,7 +592,7 @@ export async function readWorktrees(cli) {
  * While Orca cannot answer, the last answer stands: nothing is known to have changed, and clearing
  * it would send a notification again when Orca comes back.
  */
-export function createAgentReader({ cli = resolveOrcaCli(), read = readWorktrees, readQuestion = async () => null, readSuggestions, readCall, readTurnEnded = async () => null, readTerminals = () => listTerminals(cli), readLaunch, readGrants, readPane = (paneKey) => readPaneScreen(cli, paneKey), log = () => {} } = {}) {
+export function createAgentReader({ cli = resolveOrcaCli(), read = readWorktrees, readQuestion = async () => null, readSuggestions, readCall, readTurnEnded = async () => null, readTerminals = () => listTerminals(cli), readLaunch, readGrants, readPane = (paneKey) => readPaneScreen(cli, paneKey), readChatReply = createChatReader((args) => runOrca(cli, args)), log = () => {} } = {}) {
   let attention = []
   let offers = []
   let links = []
@@ -561,7 +605,7 @@ export function createAgentReader({ cli = resolveOrcaCli(), read = readWorktrees
         if (mayHoldTeam(listed)) listed = joinTeams(listed, await readTerminals().catch(() => []))
         const worktrees = await settleAgents(listed, readTurnEnded)
         attention = attentionFrom(worktrees)
-        offers = await offersOf(worktrees, readQuestion, readSuggestions, readCall, readPane, readLaunch, readGrants)
+        offers = await offersOf(worktrees, readQuestion, readSuggestions, readCall, readPane, readLaunch, { ...readGrants, readChatReply })
         links = linksFrom(worktrees)
         places = worktrees.map((worktree) => worktree.path).filter((path) => typeof path === 'string' && path.startsWith('/'))
         failing = false
