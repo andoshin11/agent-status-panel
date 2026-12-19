@@ -21,6 +21,17 @@ test('the chat’s address and last reply come from its pane key and its history
   assert.equal(lastReplyOf(undefined), null)
 })
 
+test('a chat’s reply is still its last one after /compact and other slash commands, as Orca sends to an idle chat', () => {
+  const reply = message('assistant', whole)
+  for (const after of [['/compact'], ['/compact', '/context'], ['/model opus']]) {
+    assert.equal(lastReplyOf([reply, ...after.map((text) => message('user', text))]), whole, after.join(' '))
+  }
+  for (const after of [['/clear'], ['/compact', '/clear'], ['/Users/shin を見て'], ['/compact', '次へ']]) {
+    assert.equal(lastReplyOf([reply, ...after.map((text) => message('user', text))]), null, after.join(' '))
+  }
+  assert.equal(lastReplyOf([message('user', '/compact')]), null)
+})
+
 test('a chat’s next steps are read whole and become buttons, and a chat beside a terminal agent has none', async () => {
   const readChatReply = async (agent) => (agent.paneKey === chat().paneKey ? whole : null)
   const [offer] = await offersOf(bot([chat()]), async () => null, undefined, undefined, undefined, undefined, { readChatReply })
@@ -41,7 +52,7 @@ test('the reader asks agent read once per turn, and stops asking an Orca without
   const read = createChatReader(async (args) => (calls.push(args), { state: 'done', entries: [message('assistant', whole)] }))
   assert.equal(await read(chat()), whole)
   assert.equal(await read(chat()), whole)
-  assert.deepEqual(calls, [['agent', 'read', '--id', ADDRESS, '--limit', '3', '--json']])
+  assert.deepEqual(calls, [['agent', 'read', '--id', ADDRESS, '--limit', '6', '--json']])
   assert.equal(await read(chat({ stateStartedAt: 6 })), whole)
   assert.equal(calls.length, 2)
 

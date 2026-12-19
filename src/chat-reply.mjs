@@ -5,7 +5,12 @@
 // The pane key of an agent in an Orca chat, which has no terminal: the chat's Orca session id, then its leaf.
 const CHAT_PANE = 'structured-agent-session-'
 const SESSION_ADDRESS = 'orca_session_id:'
-const ENTRIES = '3'
+// Enough to see past a few slash commands typed after the reply, such as /compact then /context.
+const ENTRIES = '6'
+// A slash command alone, such as `/compact` or `/model opus`: Claude Code runs it itself, with no
+// reply, and the conversation goes on. Orca sends /compact itself to a chat left idle long enough.
+// /clear starts it anew, so what was proposed before is gone.
+const COMMAND = /^\/(?!clear\b)[\w:.-]+(\s.*)?$/s
 // What an Orca without a command answers: an older CLI, or an older host behind a newer one.
 const MISSING = new Set(['incompatible_runtime', 'method_not_found'])
 // Kept per turn: a chat's reply does not change until its next turn ends.
@@ -27,9 +32,19 @@ export function lacksCommand(error) {
   return MISSING.has(error?.orcaCode) || (error?.orcaCode === 'invalid_argument' && /unknown command/i.test(error.message ?? ''))
 }
 
-/** The text of the chat's last entry when it is the agent's reply; null once anything follows it. */
+function isCommand(entry) {
+  return entry?.kind === 'message' && entry.role === 'user' && typeof entry.text === 'string' && COMMAND.test(entry.text.trim())
+}
+
+/**
+ * The text of the agent's reply when it is the chat's last entry, or is followed only by slash
+ * commands such as /compact, which leave it the last thing said; null once anything else follows it.
+ */
 export function lastReplyOf(entries) {
-  const last = Array.isArray(entries) ? entries.at(-1) : null
+  if (!Array.isArray(entries)) return null
+  let end = entries.length
+  while (end > 0 && isCommand(entries[end - 1])) end -= 1
+  const last = entries[end - 1]
   return last?.kind === 'message' && last.role === 'assistant' && typeof last.text === 'string' && last.text ? last.text : null
 }
 

@@ -43,7 +43,12 @@ const PR_URL = /https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/(\d+)/g
 const LINKS_MAX = 3
 // An agent at work has moved on from what its last reply linked to.
 const LINKING_STATES = new Set(['done', 'waiting', 'blocked', 'permission'])
-const NEXT_BLOCK = /```next[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/
+const NEXT_OPENING = /```next[ \t]*\r?\n/g
+const FENCE = /\r?\n?```/g
+// What web search makes an agent add after its answer, the next block included: a list of the
+// pages it read, under a heading such as `Sources:`. Nothing else may follow the block.
+const SOURCES_HEADING = /^(?:#+\s*)?(?:\*\*)?(?:sources|出典|参考(?:資料|文献|リンク)?)(?:\*\*)?\s*[:：]?\s*(?:\*\*)?$/i
+const SOURCE_LINE = /^(?:[-*+]|\d+[.)])\s+(?:\[[^\]\n]*\]\(https?:\/\/[^\s)]+\)|<?https?:\/\/\S+)/
 const CONTROL = /[\u0000-\u001f\u007f]/
 const SCREEN_LINES = '60'
 const CONTEXT_MAX = 160
@@ -179,13 +184,37 @@ function isSuggestion(value) {
   return [...label].length <= LABEL_MAX && [...prompt].length <= PROMPT_MAX && !prompt.startsWith('-')
 }
 
-/** The actions an agent proposed at the end of its reply. A bad block is the same as none. */
+function isSources(text) {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  return lines.length > 1 && SOURCES_HEADING.test(lines[0]) && lines.slice(1).every((line) => SOURCE_LINE.test(line))
+}
+
+/**
+ * The next block of a reply, `{ index, json }`, when nothing but its sources follows it. As one
+ * pattern anchored at the end would: the first opening, then the shortest content that leaves only
+ * that after its fence, since a prompt may itself mention ```next.
+ */
+function nextBlockOf(message) {
+  if (typeof message !== 'string') return null
+  for (const opening of message.matchAll(NEXT_OPENING)) {
+    const start = opening.index + opening[0].length
+    const fence = new RegExp(FENCE)
+    fence.lastIndex = start
+    for (let close = fence.exec(message); close; close = fence.exec(message)) {
+      const after = message.slice(close.index + close[0].length)
+      if (!after.trim() || isSources(after)) return { index: opening.index, json: message.slice(start, close.index) }
+    }
+  }
+  return null
+}
+
+/** The actions an agent proposed at the end of its reply, but for its sources. A bad block is the same as none. */
 export function parseSuggestions(message) {
-  const block = NEXT_BLOCK.exec(message ?? '')
+  const block = nextBlockOf(message)
   if (!block) return []
   let list
   try {
-    list = JSON.parse(block[1])
+    list = JSON.parse(block.json)
   } catch {
     return []
   }
@@ -501,7 +530,8 @@ export async function offersOf(worktrees, readQuestion, readSuggestions = async 
 
 /** The opening of the reply, then why cards follow it: on their own they do not say. */
 function proposalContext(reply) {
-  const opening = (reply ?? '').replace(NEXT_BLOCK, '').split(/\n\s*\n/).map((part) => part.trim()).find((part) => part && !NOT_PROSE.test(part))
+  const block = nextBlockOf(reply)
+  const opening = (block ? reply.slice(0, block.index) : reply ?? '').split(/\n\s*\n/).map((part) => part.trim()).find((part) => part && !NOT_PROSE.test(part))
   const summary = opening ? shorten(opening.replace(MARKDOWN_LINK, '$1').replace(MARKDOWN_EMPHASIS, ''), CONTEXT_MAX) : ''
   return summary ? `${summary}\n${PROPOSAL_NOTE}` : PROPOSAL_NOTE
 }
