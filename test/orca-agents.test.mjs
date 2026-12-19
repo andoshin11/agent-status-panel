@@ -57,6 +57,21 @@ test('parseSuggestions takes three and drops what cannot be a button', () => {
   assert.deepEqual(parseSuggestions(reply(JSON.stringify(list))), [good, good, good])
 })
 
+test('parseSuggestions reads a block followed only by its sources, as web search adds', () => {
+  const sources = '\nSources:\n- [WebGPU (web.dev)](https://web.dev/blog/webgpu)\n- [three.js manual](https://threejs.org/manual/en/webgpurenderer)\n'
+  assert.deepEqual(parseSuggestions(`${reply(JSON.stringify([proposal()]))}${sources}`), [proposal()])
+  for (const heading of ['**Sources:**', '出典:', '## 参考リンク']) {
+    assert.equal(parseSuggestions(`${reply(JSON.stringify([proposal()]))}\n${heading}\n1. https://example.com/a\n`).length, 1, heading)
+  }
+  // A prompt may mention ```next itself, and anything but sources after the block leaves none.
+  const mentions = proposal('要望を書く', 'Chat で ```next ブロックを描画する要望を書いてください')
+  assert.deepEqual(parseSuggestions(reply(JSON.stringify([mentions]))), [mentions])
+  assert.deepEqual(parseSuggestions(`${reply(JSON.stringify([mentions]))}${sources}`), [mentions])
+  assert.deepEqual(parseSuggestions(`${reply(JSON.stringify([proposal()]))}\nSources:\n- [a](https://a.example)\nand more\n`), [])
+  assert.deepEqual(parseSuggestions(`${reply(JSON.stringify([proposal()]))}\nSources:\n`), [])
+  assert.deepEqual(parseSuggestions(`${reply(JSON.stringify([proposal()]))}\n- [a](https://a.example)\n`), [])
+})
+
 test('parseSuggestions finds nothing without a well-formed block at the very end', () => {
   for (const message of [null, '', 'plain', reply('{'), reply('{"label":"x"}'), `${reply('[]')}and more`, '```json\n[]\n```']) {
     assert.deepEqual(parseSuggestions(message), [])
